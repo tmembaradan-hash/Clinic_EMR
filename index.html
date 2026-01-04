@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>سجل المريض - العيادة الصدرية</title>
+  <style>
+    body{font-family:system-ui,"Cairo",sans-serif;background:#f4f7fb;margin:0;padding:16px}
+    .card{background:#fff;border-radius:14px;padding:14px;margin:10px 0;box-shadow:0 2px 10px rgba(0,0,0,.06)}
+    input,button{width:100%;padding:10px;border-radius:10px;border:1px solid #d7dbe7;margin:6px 0}
+    button{background:#0d6efd;color:#fff;border:none;font-weight:700;cursor:pointer}
+    .muted{color:#666;font-size:13px}
+    .ok{color:#0a7c2f} .err{color:#b00020}
+    pre{white-space:pre-wrap}
+    .dlbtn{margin-top:6px}
+  </style>
+</head>
+<body>
+  <h2>🧾 سجل المريض (قراءة فقط)</h2>
+
+  <div class="card">
+    <input id="mrn" placeholder="MRN الرقم الطبي" />
+    <input id="dob" placeholder="DOB تاريخ الميلاد (YYYY-MM-DD)" />
+    <input id="code" placeholder="AccessCode كود الوصول" />
+    <button onclick="load()">دخول وعرض السجل</button>
+    <div class="muted">الحماية: قفل تلقائي بعد محاولات كثيرة + جلسة قصيرة + تنزيل آمن بدون Drive links.</div>
+    <div id="msg"></div>
+  </div>
+
+  <div class="card">
+    <pre id="out"></pre>
+  </div>
+
+<script>
+const WEBAPP_URL = "https://script.google.com/macros/s/AKfycbyKaOb9UUH7xVYwJYR3mDaev_SIUKU2wptdXQpqOEsFraFoJUXlq0hQpbn5O7n_NRdw/exec";
+
+  function show(ok, text){
+    msg.innerHTML = `<div class="${ok?'ok':'err'}">${text}</div>`;
+  }
+
+  function fingerprint(){
+    return [
+      navigator.userAgent,
+      screen.width + 'x' + screen.height,
+      Intl.DateTimeFormat().resolvedOptions().timeZone
+    ].join('|');
+  }
+
+  function jsonp(url){
+    return new Promise((resolve, reject)=>{
+      const cb = 'cb_' + Math.random().toString(16).slice(2);
+      window[cb] = (data) => {
+        resolve(data);
+        delete window[cb];
+        script.remove();
+      };
+      const script = document.createElement('script');
+      script.src = url + (url.includes('?') ? '&' : '?') + 'callback=' + cb;
+      script.onerror = reject;
+      document.body.appendChild(script);
+    });
+  }
+
+  async function login(){
+    const m = mrn.value.trim();
+    const d = dob.value.trim();
+    const c = code.value.trim();
+    if(!m || !d || !c) { show(false,'أدخل MRN + DOB + AccessCode'); return null; }
+
+    const fp = fingerprint();
+    const url = WEBAPP_URL + `?action=auth_patient&mrn=${encodeURIComponent(m)}&dob=${encodeURIComponent(d)}&code=${encodeURIComponent(c)}&fp=${encodeURIComponent(fp)}`;
+    const res = await jsonp(url);
+
+    if(!res.ok){
+      show(false, res.error || 'فشل الدخول');
+      return null;
+    }
+
+    localStorage.setItem('ptoken', res.token);
+    localStorage.setItem('pfp', fp);
+    show(true, `✅ تم الدخول | الجلسة ${res.expiresMinutes} دقيقة`);
+    return res.token;
+  }
+
+  async function load(){
+    let token = localStorage.getItem('ptoken');
+    const fpSaved = localStorage.getItem('pfp');
+    const fpNow = fingerprint();
+
+    if(!token || fpSaved !== fpNow){
+      token = await login();
+      if(!token) return;
+    }
+
+    const url = WEBAPP_URL + `?action=patient_data&token=${encodeURIComponent(token)}&fp=${encodeURIComponent(fpNow)}`;
+    const data = await jsonp(url);
+
+    if(!data.ok){
+      localStorage.removeItem('ptoken');
+      localStorage.removeItem('pfp');
+      show(false, data.error || 'فشل');
+      out.textContent = '';
+      return;
+    }
+
+    show(true,'✅ تم');
+    render(data, token, fpNow);
+  }
+
+  function render(data, token, fpNow){
+    const p = data.patient || {};
+    let text = '';
+    text += `الاسم: ${p.fullName || ''}\n`;
+    text += `MRN: ${p.mrn || ''}\n`;
+    text += `DOB: ${p.dob || ''}\n`;
+    text += `التشخيص: ${p.mainDiagnosis || ''}\n\n`;
+
+    text += `--- الزيارات ---\n`;
+    (data.visits||[]).forEach(v=>{
+      text += `• ${v.visitDate} | ${v.visitId}\n  - تقييم: ${v.assessment || ''}\n  - خطة: ${v.plan || ''}\n\n`;
+    });
+
+    text += `--- الأدوية ---\n`;
+    (data.meds||[]).forEach(m=>{
+      text += `• ${m.drugName} | ${m.dose} | ${m.frequency} | ${m.duration}\n`;
+    });
+
+    text += `\n--- المواعيد ---\n`;
+    (data.appts||[]).forEach(a=>{
+      text += `• ${a.date} ${a.time} | ${a.status} | ${a.reason}\n`;
+    });
+
+    text += `\n--- الملفات (تنزيل آمن) ---\n`;
+    (data.files||[]).forEach(f=>{
+      text += `• ${f.fileType} | ${f.title}\n`;
+    });
+
+    out.textContent = text;
+
+    // remove old buttons
+    const parent = out.parentElement;
+    parent.querySelectorAll('button.dlbtn').forEach(b=>b.remove());
+
+    (data.files||[]).forEach(f=>{
+      const b = document.createElement('button');
+      b.className = 'dlbtn';
+      b.textContent = `تنزيل: ${f.title}`;
+      b.onclick = ()=>downloadFile(token, fpNow, f.fileRowId);
+      parent.appendChild(b);
+    });
+  }
+
+  async function downloadFile(token, fpNow, fileRowId){
+    show(true,'جارٍ تجهيز الملف للتنزيل...');
+    const url = WEBAPP_URL + `?action=download_file_b64&token=${encodeURIComponent(token)}&fp=${encodeURIComponent(fpNow)}&fileRowId=${encodeURIComponent(fileRowId)}`;
+    const res = await jsonp(url);
+
+    if(!res.ok){
+      show(false, res.error || 'فشل تنزيل الملف');
+      return;
+    }
+
+    const byteChars = atob(res.base64);
+    const byteNumbers = new Array(byteChars.length);
+    for (let i=0; i<byteChars.length; i++) byteNumbers[i] = byteChars.charCodeAt(i);
+    const blob = new Blob([new Uint8Array(byteNumbers)], { type: res.mimeType || 'application/octet-stream' });
+
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = res.name || 'file';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+
+    show(true,'✅ تم تنزيل الملف');
+  }
+</script>
+</body>
+</html>
